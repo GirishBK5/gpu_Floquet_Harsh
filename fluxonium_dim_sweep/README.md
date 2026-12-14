@@ -10,11 +10,11 @@ how that package works.
 | `fluxonium_dim_sweep_config.sh` | **all parameters**: run name, device, flux values, dims, drive frequencies, solver, output, SLURM split, environment |
 | `fluxonium_dim_sweep.sh` | SLURM job script; `bash` it to submit itself as an array |
 | `fluxonium_dim_sweep.py` | main script: builds the fluxonium, solves the Floquet problem for every truncation `dim`, branch analysis, writes `dim_XXXX.h5` |
-| `plot_fluxonium_dim_sweep.ipynb` | loads a run and makes all plots (no JAX needed) |
+| `plot_fluxonium_dim_sweep.ipynb` | loads a data folder and makes all plots, each with a drive-frequency slider (no JAX needed) |
 | `check_env.py` | checks that a Python environment can run the sweep (the job runs it first) |
 | `jax_compat.py` | lets the `floquet` package run on older JAX (e.g. jax 0.6.2 in `gbk_conda_env`) |
 | `fluxonium_system.py` | fluxonium construction, truncation, η↔ε, drive grid, convergence check (numpy/scqubits) |
-| `analysis_utils.py` | η_max heuristics (ported from `p011`), HDF5 loaders |
+| `analysis_utils.py` | η_max heuristics (ported from `p011`), `Sweep` (reads a whole data folder) |
 | `validate_against_qutip.py` | PC check: this pipeline vs qutip `FloquetBasis` at a small dim |
 
 ## Physics (defaults = the rf_squid_trial device)
@@ -34,17 +34,37 @@ how that package works.
 
 ## Setting up a sweep: `fluxonium_dim_sweep_config.sh`
 
-* `RUN_NAME`: the name of the run. Output goes to
-  `floquet_gpu-tmon/output_data/<RUN_NAME>/EL8.000_EJ6.000_EC0.200_F<flux>/dim_XXXX.h5`
-  (`SAVE_ROOT` changes the `output_data` location). Use a new name for every new parameter set.
-  Re-using a name resumes that run; files made with different physics are never mixed in.
+* **Every submission gets its own data folder**, named after the SLURM job name and the array
+  job id:
+  ```
+  floquet_gpu-tmon/output_data/<RUN_NAME>/<job name>_<array job id>/
+      sweep_info.json    everything about the sweep (device, lists, solver, array layout, job, code)
+      config.sh          the parameters, frozen at submission (the jobs source it)
+      code/              copy of floquet/ + fluxonium_dim_sweep/ that the jobs run,
+                         with git_info.txt (commit + diff) and SHA256SUMS
+      submissions.log    one line per submission / resume
+      EL8.000_EJ6.000_EC0.200_F<flux>/dim_XXXX.h5 (+ run_manifest.json)
+  ```
+  The job name is `#SBATCH --job-name` in `fluxonium_dim_sweep.sh` (`flx_dimsweep`) or
+  `--job-name=...` / `-J ...` at submission. Submitting the same parameters again (e.g. after a
+  code change) therefore never overwrites or mixes with an older run, and the folder records
+  exactly which code produced it. `RUN_NAME` only groups related submissions; `SAVE_ROOT` moves
+  `output_data`.
 * `FLUX_VALUES`, `DIMS`, `OMEGA_D_VALUES` take a list *spec*: comma-separated values and
   inclusive `start:stop:step` ranges, e.g. `FLUX_VALUES="0:0.5:0.05"`,
   `OMEGA_D_VALUES="0.2:0.5:0.01,0.35"`.
-  * Each flux value is its own sub-sweep of `NUM_TASKS` GPU jobs, in its own folder.
-  * All drive frequencies of a flux value are computed in the same jobs and stored in the same
-    files. They are solved in batches on the GPU, so the cost is ~linear in their number and
-    memory does not grow.
+* Array tasks (one GPU each) per flux value = `FREQ_TASKS` × `DIM_TASKS`:
+  * `DIM_TASKS` (default 8): the dims are split with a dim³-balanced greedy assignment, so the
+    biggest dims get separate tasks. One dim cannot be split, so the task holding dim 600 sets
+    the wall time.
+  * `FREQ_TASKS` (default 1): the drive frequencies are split into this many parts
+    (interleaved: part k gets frequencies k, k+FREQ_TASKS, …, which balances the cost). Each part
+    writes its own files `dim_XXXX_fpartKKKofNNN.h5`; the notebook merges them. Use it when one
+    task cannot do all frequencies of dim 600 in the time limit:
+    task time ≈ (time per frequency at dim 600) × n_freq / FREQ_TASKS.
+  * Within a task, its frequencies are solved in batches on the GPU (cost ~linear in their
+    number, memory constant).
+  * Array index = (flux_idx × FREQ_TASKS + freq_task) × DIM_TASKS + dim_task.
 * `SAVE_ALL_MODES=true` (default now) also stores the Floquet modes of **all** branches.
   `SAVE_ALL_MODES_MAX_DIM` limits it to small dims (0 = all) and `MODES_DTYPE` sets the precision.
   The size is Σ dim² × 201 × 8 B ≈ **6 GB per (flux, drive frequency)** for the default dims;
@@ -74,29 +94,32 @@ Alternatively, `ENV_MODE=uv` uses the collaborators' pinned environment (jax 0.9
 
 ```bash
 cd floquet_gpu-tmon/fluxonium_dim_sweep
-# edit fluxonium_dim_sweep_config.sh (RUN_NAME, FLUX_VALUES, OMEGA_D_VALUES, ...)
+# edit fluxonium_dim_sweep_config.sh (RUN_NAME, FLUX_VALUES, OMEGA_D_VALUES, FREQ_TASKS, ...)
 bash fluxonium_dim_sweep.sh --dry-run    # prints the plan: fluxes, frequencies, dims, array size, output size
-bash fluxonium_dim_sweep.sh              # submits NUM_TASKS x n_flux array tasks
+bash fluxonium_dim_sweep.sh              # submits; prints "DATA FOLDER (give this to the notebook): ..."
+bash fluxonium_dim_sweep.sh --resume <data folder>   # finish it after a timeout / preemption / failure
 ```
-* Extra sbatch options can be appended, e.g. `bash fluxonium_dim_sweep.sh --time=06:00:00`.
+* Always submit with `bash`, not `sbatch` (a direct `sbatch` job stops with a message).
+* Extra sbatch options can be appended, e.g. `bash fluxonium_dim_sweep.sh --time=1-00:00:00 -J flx_long`.
 * Quick test first:
-  `RUN_NAME=test DIMS="10,100,300" NUM_TASKS=1 bash fluxonium_dim_sweep.sh --partition=gpu_devel --time=02:00:00`
-* At submission all parameters are frozen into `output_data/<RUN_NAME>/submissions/<date>_config.sh`,
-  and the jobs read that file. You can therefore edit the config for the next run while jobs are
-  still queued. The snapshot also records exactly what was submitted.
+  `RUN_NAME=test DIMS="10,100,300" DIM_TASKS=1 bash fluxonium_dim_sweep.sh --partition=gpu_devel --time=02:00:00`
+* The jobs read the parameters from the data folder's `config.sh` and run the code in its `code/`
+  folder, so the config and the code can be edited (for the next run) while jobs are queued.
+* `--resume <data folder>` resubmits that sweep with its own frozen parameters and code; completed
+  files are skipped. New logs get the new job id; the data stay in the same folder.
 * Every job first runs `check_env.py --require-gpu`, so an environment problem fails in seconds.
 * Logs go to `out/<job name>_<array job id>/output-…_<task>.txt` and
   `err/<job name>_<array job id>/errors-…_<task>.txt` (next to the script). The array is
   submitted on hold and released once these folders exist, because SLURM does not create them.
   Each finished dim prints a line with timings, the ODE step count,
   `max_steps`, memory and η_max; with several frequency batches there is a progress line per batch.
-* Re-submitting the same `RUN_NAME` skips completed dims (useful after a timeout or a
-  `scavenge_gpu` preemption). A file computed with different physics in the same folder makes the
-  job stop rather than mix runs.
 * Only H100/H200/B200 partitions are requested, because the solver runs in float64 and the other
   GPUs are slow in FP64.
-* Plot: open `plot_fluxonium_dim_sweep.ipynb`, set `RUN_NAME`, then `FLUX`/`FREQ_IDX` for the
-  detailed sections.
+* Plot: open `plot_fluxonium_dim_sweep.ipynb` and set `DATA_DIR` to the data folder; nothing else
+  is needed. Every plot has a drive-frequency slider (`ipywidgets`); `FLUX` picks the flux point of
+  the detailed sections. `USE_SLIDERS=False` (or `FLX_SLIDERS=0`) draws static plots at
+  `FREQ_IDX`, e.g. for exporting to html/pdf. The notebook copy inside a data folder
+  (`code/fluxonium_dim_sweep/`) finds its data folder by itself.
 
 ## Speed-ups used
 
@@ -115,18 +138,34 @@ bash fluxonium_dim_sweep.sh              # submits NUM_TASKS x n_flux array task
   Exceeding it would otherwise crash the whole grid. Failed solves are retried with `max_steps`
   doubled.
 
-## Output: `dim_XXXX.h5` (one per truncation size and flux value)
+## Output: `dim_XXXX.h5` (one per truncation size, flux value and frequency part)
+
+With `FREQ_TASKS > 1` the files are `dim_XXXX_fpartKKKofNNN.h5` and each holds only its
+frequencies; `drive/freq_index` gives their index in the full sorted list of drive frequencies
+(the arrays below then have n_freq = that part's count). Read a data folder with
+`analysis_utils.Sweep`, which merges the parts and always uses the global frequency index:
+
+```python
+from analysis_utils import Sweep
+sw = Sweep("<data folder>"); sw.describe()
+sw.fluxes, sw.dims(flux), sw.f_d_GHz(flux), sw.eta, sw.system(flux), sw.drive(flux), sw.config(flux)
+sw.avg_n(flux, dim, freq_idx)                      # (n_amp, dim)
+sw.branch_modes(flux, dim, freq_idx, branch)       # (n_amp, dim) = <j|branch>
+sw.eta_max(flux)                                   # {heuristic: (n_dim, n_freq, n_tracked)}
+sw.solver(flux, dim), sw.status()
+```
 
 Attributes: `config_json` (all CLI arguments), `meta_json` (versions, GPU, node, SLURM ids, conda
-env, eigh mode), `created`, `dim`, `complete`. Each run folder also has `run_manifest.json`, and the
-run has `submissions/*_config.sh`.
+env, eigh mode, data folder, code id), `created`, `dim`, `freq_task_id`, `freq_tasks`,
+`complete`. Each flux folder also has `run_manifest.json` (dim split, frequency split, file names).
 
 | group/dataset | shape | meaning |
 |---|---|---|
 | `system/{EJ,EC,EL,flux,cutoff}` | | inputs (2π·GHz) |
 | `system/{omega_q,alpha,omega_p,phi_min,Vpp,phi_zpf,n_zpf,gamma,gamma_0,beta,g3,g4,omega_L,E0,omega_12}` | | derived |
 | `system/evals_full` | (cutoff,) | all eigenvalues of the full diagonalization |
-| `drive/{omega_d_values,omega_d_reference,omega_d,f_d_GHz,omega_d_over_omega_q,omega_d_over_omega_p,eta,epsilon}` | ε: (n_amp, n_freq) | drive grid |
+| `drive/{omega_d_values,omega_d_reference,omega_d,f_d_GHz,omega_d_over_omega_q,omega_d_over_omega_p,eta,epsilon}` | ε: (n_amp, n_freq) | drive grid (this file's frequencies) |
+| `drive/{freq_index,n_freq_total}` | (n_freq,) | global index of each frequency; total number of frequencies |
 | `truncation/{dim,H0_evals,charge_op}` | (dim,), (dim,dim) | exact operators simulated |
 | `results/avg_n` | (n_freq, n_amp, dim) | ⟨N⟩ of branch b vs η |
 | `results/quasienergies` | (n_freq, n_amp, dim) | branch-ordered, in (−ω_d/2, ω_d/2] |
@@ -154,5 +193,10 @@ On CPU locally:
 * Several frequencies in padded batches agree with single-frequency runs to ~1e-14. The host-LAPACK
   eigh fallback agrees with the default eigh to ~1e-13.
 * `all_modes` reproduce `avg_n` to complex64 precision.
-* The SLURM script was tested with stand-ins for sbatch/module/conda (submission, frozen
-  snapshot, flux→task mapping, resume). **It has not yet run on Bouchet itself.**
+* Frequencies split over 2 jobs (`FREQ_TASKS=2`) and merged by `Sweep` agree with a single-job run
+  to ~1e-11 (identical branch assignment, η_max and solver diagnostics).
+* The SLURM script was tested with stand-ins for sbatch/scontrol/module/conda: new data folder per
+  submission, frozen parameters and code (edits after submission are ignored), the (flux,
+  frequency part, dim group) task mapping, `--resume` (recomputes only missing files), log folders.
+  The notebook was run on the resulting data folder at several slider positions.
+  **It has not yet run on Bouchet itself.**

@@ -9,14 +9,17 @@
 #   (sorted, duplicates removed, float ranges rounded to 10 significant digits)
 #
 # Values written as ${VAR:-default} can be overridden from the environment, e.g.
-#   RUN_NAME=test DIMS="10,50" NUM_TASKS=1 bash fluxonium_dim_sweep.sh --partition=gpu_devel
+#   RUN_NAME=test DIMS="10,50" DIM_TASKS=1 bash fluxonium_dim_sweep.sh --partition=gpu_devel
 # =========================================================================================
 
-# ---- run name: a new folder floquet_gpu-tmon/output_data/<RUN_NAME>/ --------------------
-# Results go to $SAVE_ROOT/$RUN_NAME/EL<EL>_EJ<EJ>_EC<EC>_F<flux>/dim_XXXX.h5 (one folder per
-# flux value). Re-using a RUN_NAME resumes it (finished dims are skipped); a RUN_NAME whose
-# existing files were made with different physics parameters is refused, so give every new
-# parameter set a new name.
+# ---- run name: a folder floquet_gpu-tmon/output_data/<RUN_NAME>/ ------------------------
+# Every submission writes to a NEW data folder inside it, named after the SLURM job name
+# (#SBATCH --job-name in fluxonium_dim_sweep.sh, or --job-name=...) and the array job id:
+#   $SAVE_ROOT/$RUN_NAME/<job name>_<array job id>/EL<EL>_EJ<EJ>_EC<EC>_F<flux>/dim_XXXX.h5
+# together with sweep_info.json, the frozen parameters (config.sh) and a copy of the code.
+# Submitting the same parameters again therefore never overwrites or mixes with an earlier
+# run. To finish an interrupted run use  bash fluxonium_dim_sweep.sh --resume <data folder>.
+# RUN_NAME just groups related submissions.
 RUN_NAME="${RUN_NAME:-dimsweep_v1}"
 SAVE_ROOT="${SAVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/output_data}"
 
@@ -24,7 +27,7 @@ SAVE_ROOT="${SAVE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/output_
 EJ=6.0
 EC=0.2
 EL=8.0
-# external flux / Phi_0 (spec). One sub-sweep (= NUM_TASKS array tasks) per value.
+# external flux / Phi_0 (spec). One sub-sweep (= FREQ_TASKS x DIM_TASKS array tasks) per value.
 FLUX_VALUES="${FLUX_VALUES:-0.0}"
 CUTOFF=1000          # oscillator basis of the full diagonalization (> largest dim)
 CUTOFF_CHECK=0       # 0 -> CUTOFF + max(200, CUTOFF/4) for the convergence check; -1 skips
@@ -38,8 +41,8 @@ DIMS="${DIMS:-5:150:5,160:300:10,325:600:25}"
 #   omega_q : omega_d = value * (E1 - E0)        e.g. "0.35" or "0.2:0.5:0.01"
 #   omega_p : omega_d = value * sqrt(8 EC V'')
 #   GHz     : omega_d = 2 pi * value, value = f_d in GHz   e.g. "1.0:2.0:0.05"
-# All frequencies of a flux point are computed in the same job (in batches on the GPU);
-# the cost grows ~linearly with their number.
+# The frequencies of a flux point are split over FREQ_TASKS jobs (see below); each job
+# computes its frequencies in batches on the GPU, with a cost ~linear in their number.
 OMEGA_D_VALUES="${OMEGA_D_VALUES:-0.35}"
 OMEGA_D_REFERENCE="${OMEGA_D_REFERENCE:-omega_q}"
 DRIVE="sin"                    # sin (as in get_floquet_overlaps) or cos (floquet.Model)
@@ -64,11 +67,19 @@ MODES_DTYPE="complex64"        # complex64 (8 B) or complex128 (16 B) per amplit
 # Size of all_modes = sum(dim^2) * ETA_NUM * n_freq * n_flux * 8 B. For the default DIMS that
 # is ~6 GB per (flux, frequency); `bash fluxonium_dim_sweep.sh --dry-run` prints the total.
 
-# ---- parallelization: each flux value is split over NUM_TASKS array tasks (1 GPU each) ----
-# The dims are distributed with a cost (~dim^3) balanced greedy assignment, so the
-# biggest dims end up in separate tasks. Total array size = NUM_TASKS * (number of fluxes).
+# ---- parallelization: array tasks (1 GPU each) per flux value = FREQ_TASKS x DIM_TASKS ----
+# DIM_TASKS : the dims are distributed with a cost (~dim^3) balanced greedy assignment, so
+#             the biggest dims end up in separate tasks. A single dim cannot be split, so
+#             the task with dim 600 sets the wall time; more DIM_TASKS does not shorten it.
+# FREQ_TASKS: the drive frequencies are split into this many parts (interleaved: part k gets
+#             frequencies k, k+FREQ_TASKS, ...), each with all its dims split as above. Use it
+#             when one task cannot do all frequencies of dim 600 within the time limit:
+#             task time ~ (time per frequency at dim 600) x n_freq / FREQ_TASKS.
+#             Each part writes its own files (dim_XXXX_fpartKKKofNNN.h5); the notebook merges them.
+# Total array size = FREQ_TASKS * DIM_TASKS * (number of flux values).
 # Bouchet per-user limits on running jobs: gpu_h200 6, gpu_b200 6, gpu_h100 12.
-NUM_TASKS=${NUM_TASKS:-8}
+DIM_TASKS=${DIM_TASKS:-${NUM_TASKS:-8}}
+FREQ_TASKS=${FREQ_TASKS:-1}
 
 # ---- python environment ----
 # ENV_MODE=conda : `conda activate $CONDA_ENV` (needs jax with CUDA, dynamiqs, equinox,

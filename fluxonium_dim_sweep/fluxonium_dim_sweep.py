@@ -25,9 +25,13 @@ before the next one starts, so any number of frequencies fits in GPU and host me
 Each dim is written to its own self-describing HDF5 file <out_dir>/dim_XXXX.h5. It is
 written to a temporary file that is renamed when complete, so a job that dies keeps the
 dims it finished, and re-running the same command skips completed dims. Several SLURM
-array tasks can share the dims of one run: --task_id/--num_tasks split them with a
-greedy, cost (~dim^3) balanced assignment. One run directory = one flux value; the SLURM
-script loops over flux values (one sub-sweep each).
+array tasks can share one flux value:
+  * --task_id/--num_tasks split the dims with a greedy, cost (~dim^3) balanced assignment;
+  * --freq_task_id/--freq_tasks split the drive frequencies (interleaved: part k gets
+    frequencies k, k + freq_tasks, ...). With freq_tasks > 1 each part writes
+    dim_XXXX_fpartKKKofNNN.h5, holding its frequencies and their global indices
+    (drive/freq_index); analysis_utils.Sweep merges the parts.
+One out_dir = one flux value; the SLURM script runs one sub-sweep per flux value.
 
 Run `python fluxonium_dim_sweep.py --help` for all options. See README.md.
 """
@@ -83,7 +87,7 @@ from fluxonium_system import (  # noqa: E402
     OMEGA_D_REFERENCES, TWO_PI, FluxoniumSystem, convergence_check, drive_grid,
 )
 
-SCRIPT_VERSION = "2.0"
+SCRIPT_VERSION = "2.1"
 
 
 # ========================================================================================
@@ -186,6 +190,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     g.add_argument("--eta_start", type=float, default=0.0)
     g.add_argument("--eta_end", type=float, default=4.0)
     g.add_argument("--eta_num", type=int, default=201)
+    g.add_argument("--freq_task_id", type=int, default=0,
+                   help="this task's part of the drive frequencies (SLURM array)")
+    g.add_argument("--freq_tasks", type=int, default=1,
+                   help="number of parts the drive frequencies are split into; part k gets "
+                        "frequencies k, k + freq_tasks, ... (interleaved: balanced cost)")
 
     g = p.add_argument_group("solver")
     g.add_argument("--atol", type=float, default=1e-8)
@@ -230,6 +239,11 @@ def parse_args(argv=None) -> argparse.Namespace:
         p.error(f"largest dim {max(args.dims)} exceeds --cutoff {args.cutoff}")
     if not 0 <= args.task_id < args.num_tasks:
         p.error("need 0 <= task_id < num_tasks")
+    if not 0 <= args.freq_task_id < args.freq_tasks:
+        p.error("need 0 <= freq_task_id < freq_tasks")
+    if args.freq_tasks > len(args.omega_d_values):
+        p.error(f"freq_tasks={args.freq_tasks} exceeds the {len(args.omega_d_values)} drive "
+                f"frequencies")
     if min(args.tracked_branches) < 0 or max(args.tracked_branches) >= min(args.dims):
         p.error("tracked branches must be < the smallest dim")
     if args.eta_num < 2:
@@ -240,6 +254,27 @@ def parse_args(argv=None) -> argparse.Namespace:
 def saves_all_modes(args, dim: int) -> bool:
     return args.save_all_modes and (args.save_all_modes_max_dim <= 0
                                     or dim <= args.save_all_modes_max_dim)
+
+
+def output_name(dim: int, freq_task_id: int, freq_tasks: int) -> str:
+    """dim_XXXX.h5, or dim_XXXX_fpartKKKofNNN.h5 when the frequencies are split."""
+    if freq_tasks == 1:
+        return f"dim_{dim:04d}.h5"
+    return f"dim_{dim:04d}_fpart{freq_task_id:03d}of{freq_tasks:03d}.h5"
+
+
+def freq_part(n_freq: int, freq_task_id: int, freq_tasks: int) -> np.ndarray:
+    """Global indices of the drive frequencies of one part (interleaved split)."""
+    return np.arange(n_freq)[freq_task_id::freq_tasks]
+
+
+def select_freqs(grid: dict, idx: np.ndarray) -> dict:
+    """The drive grid restricted to the frequencies idx (eta is shared)."""
+    out = {k: (v if k == "eta" else v[:, idx] if k == "epsilon" else np.asarray(v)[idx])
+           for k, v in grid.items()}
+    out["freq_index"] = np.asarray(idx, dtype=np.int64)   # global frequency index
+    out["n_freq_total"] = int(len(grid["omega_d"]))
+    return out
 
 
 # ========================================================================================
@@ -444,9 +479,10 @@ def versions() -> dict:
         out["device_kind"] = jax.devices()[0].device_kind
     except Exception:
         out["device_kind"] = "n/a"
-    for k in ("SLURM_JOB_ID", "SLURM_ARRAY_JOB_ID", "SLURM_ARRAY_TASK_ID", "SLURM_JOB_PARTITION",
-              "SLURM_JOB_NODELIST", "SLURM_CPUS_PER_TASK", "CUDA_VISIBLE_DEVICES",
-              "CONDA_DEFAULT_ENV"):
+    for k in ("SLURM_JOB_ID", "SLURM_JOB_NAME", "SLURM_ARRAY_JOB_ID", "SLURM_ARRAY_TASK_ID",
+              "SLURM_JOB_PARTITION", "SLURM_JOB_NODELIST", "SLURM_CPUS_PER_TASK",
+              "CUDA_VISIBLE_DEVICES", "CONDA_DEFAULT_ENV",
+              "FLX_DATA_DIR", "FLX_CODE_GIT"):   # set by fluxonium_dim_sweep.sh
         out[k] = os.environ.get(k, "")
     return out
 
@@ -503,8 +539,8 @@ def existing_output_ok(path: Path, config: dict, need_all_modes: bool) -> bool:
     diff = [k for k in _PHYSICS_KEYS if old.get(k) != config.get(k)]
     if diff:
         raise RuntimeError(
-            f"{path} exists but was computed with different {diff}. Use a new RUN_NAME "
-            f"(--out_dir) or --overwrite.")
+            f"{path} exists but was computed with different {diff}. Use another --out_dir "
+            f"(a new submission of fluxonium_dim_sweep.sh) or --overwrite.")
     if need_all_modes and not has_all_modes:
         print(f"{path.name} exists without all_modes, which are now requested -> recompute",
               flush=True)
@@ -562,13 +598,15 @@ def run_dim(dim: int, system: FluxoniumSystem, derived: dict, grid: dict, conv: 
     retries_per_freq = np.zeros(n_freq, dtype=np.int64)
     batch_rows = []  # (first freq idx, n_freq in batch, max_steps, retries, solve s, branch s)
 
-    out_path = args.out_dir / f"dim_{dim:04d}.h5"
+    out_path = args.out_dir / output_name(dim, args.freq_task_id, args.freq_tasks)
     tmp_path = args.out_dir / f".{out_path.name}.partial"
     with h5py.File(tmp_path, "w") as f:
         f.attrs["config_json"] = json.dumps(config)
         f.attrs["meta_json"] = json.dumps(meta)
         f.attrs["created"] = datetime.datetime.now().isoformat(timespec="seconds")
         f.attrs["dim"] = dim
+        f.attrs["freq_task_id"] = args.freq_task_id
+        f.attrs["freq_tasks"] = args.freq_tasks
         f.attrs["complete"] = False
         write_items(f, {
             "system": {**system.params(), **derived,
@@ -677,8 +715,9 @@ def main(argv=None) -> None:
     t_start = time.time()
     meta = versions()
     print("=" * 88)
-    print(f"fluxonium_dim_sweep.py v{SCRIPT_VERSION}  task {args.task_id}/{args.num_tasks}  "
-          f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}")
+    print(f"fluxonium_dim_sweep.py v{SCRIPT_VERSION}  dim task {args.task_id}/{args.num_tasks}, "
+          f"frequency part {args.freq_task_id}/{args.freq_tasks}  "
+          f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}  ({Path(__file__).resolve()})")
     print(f"JAX {meta['jax']} (jaxlib {meta['jaxlib']}, eigh: {JAX_COMPAT_MODE}), dynamiqs "
           f"{meta['dynamiqs']}, backend={meta['jax_backend']} devices={meta['jax_devices']}")
     print("=" * 88, flush=True)
@@ -695,19 +734,27 @@ def main(argv=None) -> None:
     t0 = time.time()
     system = FluxoniumSystem(EJ, EC, EL, args.flux, args.cutoff)
     derived = system.derived()
-    grid = drive_grid(derived, args.omega_d_values, args.omega_d_reference,
-                      args.eta_start, args.eta_end, args.eta_num)
-    n_freq = len(grid["omega_d"])
+    grid_all = drive_grid(derived, args.omega_d_values, args.omega_d_reference,
+                          args.eta_start, args.eta_end, args.eta_num)
+    n_freq_total = len(grid_all["omega_d"])
+    # this task's part of the drive frequencies (all of them if freq_tasks == 1)
+    my_freqs = freq_part(n_freq_total, args.freq_task_id, args.freq_tasks)
+    grid = select_freqs(grid_all, my_freqs)
+    n_freq = len(my_freqs)
     fd = grid["f_d_GHz"]
-    fd_txt = (np.round(fd, 6).tolist() if n_freq <= 8
+    fd_txt = (str(np.round(fd, 6).tolist()) if n_freq <= 8
               else f"{n_freq} values {fd[0]:.6f}..{fd[-1]:.6f}")
+    if args.freq_tasks > 1:
+        fd_txt += (f"  [frequency part {args.freq_task_id} of {args.freq_tasks}: global "
+                   f"indices {my_freqs.tolist() if n_freq <= 12 else my_freqs[:12].tolist() + ['...']}"
+                   f" of {n_freq_total}]")
     print(f"fluxonium EJ={args.EJ} EC={args.EC} EL={args.EL} GHz, flux={args.flux}, "
           f"cutoff={args.cutoff}: diagonalized in {time.time() - t0:.1f} s\n"
           f"  omega_q/2pi={derived['omega_q'] / TWO_PI:.6f} GHz, alpha/2pi="
           f"{derived['alpha'] / TWO_PI * 1e3:.3f} MHz, omega_p/2pi={derived['omega_p'] / TWO_PI:.6f}"
           f" GHz, n_zpf={derived['n_zpf']:.4f}, gamma={derived['gamma']:.3f}\n"
           f"  f_d = omega_d/2pi [GHz] = {fd_txt}  ({args.omega_d_reference} units: "
-          f"{args.omega_d_values if n_freq <= 8 else '...'})\n"
+          f"{grid['omega_d_values'].tolist() if n_freq <= 8 else '...'})\n"
           f"  eta = {args.eta_start}:{args.eta_end}:{args.eta_num}, eps_max = "
           f"{np.round(np.abs(grid['epsilon']).max(), 3)}", flush=True)
 
@@ -725,16 +772,23 @@ def main(argv=None) -> None:
     # ---------------- which dims does this task do ----------------
     split = assign_dims(args.dims, args.num_tasks)
     my_dims = split[args.task_id]
-    if args.task_id == 0:
+    if args.task_id == 0 and args.freq_task_id == 0:
         manifest = {"config": config, "dims": args.dims, "task_split": split,
-                    "f_d_GHz": fd.tolist(), "meta": meta,
-                    "all_modes_bytes_run": all_modes_bytes(args, args.dims, n_freq),
+                    "f_d_GHz": grid_all["f_d_GHz"].tolist(),
+                    "freq_split": [freq_part(n_freq_total, k, args.freq_tasks).tolist()
+                                   for k in range(args.freq_tasks)],
+                    "files": {str(d): [output_name(d, k, args.freq_tasks)
+                                       for k in range(args.freq_tasks)] for d in args.dims},
+                    "system": {k: (float(v) if np.ndim(v) == 0 else None)
+                               for k, v in {**system.params(), **derived}.items()},
+                    "meta": meta,
+                    "all_modes_bytes_run": all_modes_bytes(args, args.dims, n_freq_total),
                     "created": datetime.datetime.now().isoformat(timespec="seconds")}
         (args.out_dir / "run_manifest.json").write_text(json.dumps(manifest, indent=1))
     todo = []
     for d in my_dims:
-        if not args.overwrite and existing_output_ok(args.out_dir / f"dim_{d:04d}.h5", config,
-                                                     saves_all_modes(args, d)):
+        path = args.out_dir / output_name(d, args.freq_task_id, args.freq_tasks)
+        if not args.overwrite and existing_output_ok(path, config, saves_all_modes(args, d)):
             print(f"[dim {d}] already done, skipping", flush=True)
         else:
             todo.append(d)
@@ -742,7 +796,7 @@ def main(argv=None) -> None:
     if args.save_all_modes:
         print(f"  all_modes ({args.modes_dtype}) for this task: "
               f"{fmt_bytes(all_modes_bytes(args, todo, n_freq))}; whole run (this flux): "
-              f"{fmt_bytes(all_modes_bytes(args, args.dims, n_freq))}", flush=True)
+              f"{fmt_bytes(all_modes_bytes(args, args.dims, n_freq_total))}", flush=True)
 
     # largest first, so the expensive dims are not the ones cut off by the time limit
     summary, failed = [], []
@@ -755,12 +809,13 @@ def main(argv=None) -> None:
             failed.append(d)
         jax.clear_caches()  # every dim recompiles (new shapes); free the old executables
 
-    print(f"\ntask {args.task_id} finished {len(summary)} dims in "
+    print(f"\ndim task {args.task_id}, frequency part {args.freq_task_id}: finished {len(summary)} dims in "
           f"{(time.time() - t_start) / 60:.1f} min: "
           + ", ".join(f"{s['dim']}:{s['total_s']:.0f}s" for s in sorted(summary, key=lambda s: s['dim'])),
           flush=True)
     if failed:
-        print(f"task {args.task_id}: FAILED dims {sorted(failed)}", flush=True)
+        print(f"dim task {args.task_id}, frequency part {args.freq_task_id}: FAILED dims "
+              f"{sorted(failed)}", flush=True)
         sys.exit(1)
 
 

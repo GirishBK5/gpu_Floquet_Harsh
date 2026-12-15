@@ -1,4 +1,5 @@
 # Compare various solvers for floquet. 
+This is a copy of https://github.com/HarshBabla99/floquet_gpu.git
 
 ## Install
 

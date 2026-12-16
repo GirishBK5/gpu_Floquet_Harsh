@@ -15,6 +15,7 @@ import glob
 import json
 import os
 import re
+from typing import NamedTuple
 
 import h5py
 import numpy as np
@@ -281,11 +282,11 @@ def load_run(run_dir: str, load_modes: bool = False, dims=None) -> dict[int, dic
 
 
 # ----------------------------------------------------------------------------------------
-# A whole data folder (one submission of fluxonium_dim_sweep.sh)
+# One device point: a folder of dim_XXXX[_fpartKKKofNNN].h5 files
 # ----------------------------------------------------------------------------------------
 _DIM_RE = re.compile(r"^dim_(\d+)(?:_fpart(\d+)of(\d+))?\.h5$")
 
-# per-frequency solver arrays (merged onto the global frequency axis by Sweep.solver)
+# per-frequency solver arrays (merged onto the global frequency axis by PointData.solver)
 _SOLVER_PER_FREQ = ("probe_nsteps", "probe_naccepted", "probe_nrejected", "probe_epsilon",
                     "probe_eta", "max_steps_per_freq", "grid_retries_per_freq", "n_clash_per_freq")
 
@@ -303,8 +304,337 @@ def _decode(v):
     return v.decode() if isinstance(v, bytes) else v
 
 
-class Sweep:
-    """Everything in one data folder, $SAVE_ROOT/$RUN_NAME/<job name>_<array job id>/.
+class PointData:
+    """The results of one device point (one folder of dim files).
+
+    freq_idx is always the GLOBAL index into the drive frequencies; when they were split
+    over FREQ_TASKS jobs (dim_XXXX_fpartKKKofNNN.h5) the right file is found automatically.
+    A dim counts as done when all its frequency parts are complete.
+    """
+
+    def __init__(self, folder: str, n_parts_hint: int = 1):
+        self.folder = folder
+        self.parts: dict[int, dict[int, str]] = {}            # dim -> part -> path
+        n_parts = None
+        for q in glob.glob(os.path.join(folder, "dim_*.h5")):
+            m = _DIM_RE.match(os.path.basename(q))
+            if not m or not _is_complete(q):
+                continue
+            k, n = (int(m.group(2)), int(m.group(3))) if m.group(2) else (0, 1)
+            if n_parts is not None and n != n_parts:
+                raise ValueError(f"{folder} mixes files split into {n_parts} and {n} frequency parts")
+            n_parts = n
+            self.parts.setdefault(int(m.group(1)), {})[k] = q
+        self.parts = {d: self.parts[d] for d in sorted(self.parts)}
+        self.n_parts = n_parts or int(n_parts_hint)
+        self._cache: dict = {}
+
+    def __repr__(self):
+        return f"PointData({self.folder!r}, {len(self.dims())} dims)"
+
+    # ---------------------------------------------------------------- bookkeeping ------
+    def dims(self) -> np.ndarray:
+        """Dims whose frequency parts are all complete."""
+        return np.array([d for d, p in self.parts.items() if len(p) == self.n_parts], dtype=int)
+
+    def partial_dims(self) -> dict[int, list[int]]:
+        """{dim: frequency parts done} for dims with only some parts complete."""
+        return {d: sorted(p) for d, p in self.parts.items() if len(p) < self.n_parts}
+
+    def point_info(self) -> dict | None:
+        """point_info.json (m050_fluxonium_gamma_beta_sweep.py): point, circuit, derived, convergence."""
+        p = os.path.join(self.folder, "point_info.json")
+        return json.load(open(p)) if os.path.exists(p) else None
+
+    def _any_file(self, dim: int | None = None) -> str:
+        dims = self.dims() if dim is None else [dim]
+        if len(dims) == 0:
+            raise FileNotFoundError(f"no completed dims in {self.folder}")
+        return self.parts[int(dims[-1])][min(self.parts[int(dims[-1])])]
+
+    def config(self) -> dict:
+        """CLI configuration of the Python script (all parameters, see config_json)."""
+        with h5py.File(self._any_file(), "r") as f:
+            return json.loads(f.attrs["config_json"])
+
+    def meta(self, dim: int | None = None) -> dict:
+        """Software versions, GPU, node and SLURM ids of the job that computed a file."""
+        with h5py.File(self._any_file(dim), "r") as f:
+            return json.loads(f.attrs["meta_json"])
+
+    def _file_freq_index(self, path: str) -> np.ndarray:
+        key = ("fidx", path)
+        if key not in self._cache:
+            with h5py.File(path, "r") as f:
+                self._cache[key] = (f["drive/freq_index"][()] if "freq_index" in f["drive"]
+                                    else np.arange(len(f["drive/omega_d"])))
+        return self._cache[key]
+
+    def _locate(self, dim: int, freq_idx: int) -> tuple[str, int]:
+        """(file, index in that file) of a global drive-frequency index."""
+        for path in self.parts[int(dim)].values():
+            loc = np.flatnonzero(self._file_freq_index(path) == freq_idx)
+            if loc.size:
+                return path, int(loc[0])
+        raise IndexError(f"frequency index {freq_idx} not found for dim {dim} in {self.folder}")
+
+    # ---------------------------------------------------------------- system / drive ---
+    def system(self) -> dict:
+        """Device parameters and derived quantities (2*pi*GHz), incl. evals_full."""
+        if "system" not in self._cache:
+            with h5py.File(self._any_file(), "r") as f:
+                self._cache["system"] = {k: _decode(v) for k, v in f["system"].items()}
+        return self._cache["system"]
+
+    def drive(self) -> dict:
+        """The full drive grid (all frequency parts merged):
+        omega_d_values, omega_d, f_d_GHz, omega_d_over_omega_q/_p (n_freq,), eta (n_amp,),
+        epsilon (n_amp, n_freq), omega_d_reference, drive, hamiltonian."""
+        if "drive" not in self._cache:
+            dim = int(self.dims()[-1])
+            out = {}
+            for path in self.parts[dim].values():
+                with h5py.File(path, "r") as f:
+                    g = f["drive"]
+                    idx = self._file_freq_index(path)
+                    n_tot = int(g["n_freq_total"][()]) if "n_freq_total" in g else len(idx)
+                    for k in ("omega_d_values", "omega_d", "f_d_GHz", "omega_d_over_omega_q",
+                              "omega_d_over_omega_p"):
+                        out.setdefault(k, np.full(n_tot, np.nan))[idx] = g[k][()]
+                    eps = g["epsilon"][()]
+                    out.setdefault("epsilon", np.full((eps.shape[0], n_tot), np.nan))[:, idx] = eps
+                    for k in ("eta", "omega_d_reference", "drive", "hamiltonian"):
+                        out[k] = _decode(g[k])
+            self._cache["drive"] = out
+        return self._cache["drive"]
+
+    def f_d_GHz(self) -> np.ndarray:
+        return self.drive()["f_d_GHz"]
+
+    @property
+    def eta(self) -> np.ndarray:
+        """The eta grid of this point (absolute units, as used in eps)."""
+        return self.drive()["eta"]
+
+    def eta_units(self) -> dict:
+        """How the eta grid was specified: {'units': 'n_zpf' or 'absolute', 'scale', 'n_zpf'}.
+        units 'n_zpf' (m050_fluxonium_gamma_beta_sweep.py --eta_units n_zpf): eta =
+        linspace(start, end, num) * scale with scale = n_zpf of the point; eta / n_zpf is
+        then the same grid for every point. Older files / fluxonium_dim_sweep.py: 'absolute'."""
+        c = self.config()
+        return {"units": c.get("eta_units", "absolute"), "scale": float(c.get("eta_scale", 1.0)),
+                "n_zpf": float(self.system()["n_zpf"])}
+
+    def n_freq(self) -> int:
+        return len(self.drive()["omega_d"])
+
+    def tracked(self) -> list[int]:
+        with h5py.File(self._any_file(), "r") as f:
+            return [int(b) for b in f["results/tracked_branches"][()]]
+
+    def truncation(self, dim: int) -> dict:
+        """H0_evals (dim,) and charge_op (dim, dim) actually simulated."""
+        with h5py.File(self._any_file(dim), "r") as f:
+            return {k: f["truncation"][k][()] for k in ("H0_evals", "charge_op")}
+
+    def convergence(self) -> dict | None:
+        """Truncated operators at CUTOFF vs CUTOFF_CHECK (see fluxonium_system.convergence_check)."""
+        with h5py.File(self._any_file(), "r") as f:
+            return {k: v[()] for k, v in f["convergence"].items()} if "convergence" in f else None
+
+    # ---------------------------------------------------------------- results -----------
+    def _read(self, dim, freq_idx, name, *index):
+        path, w = self._locate(dim, freq_idx)
+        with h5py.File(path, "r") as f:
+            return f["results"][name][(w,) + index]
+
+    def avg_n(self, dim: int, freq_idx: int) -> np.ndarray:
+        """(n_amp, dim): <N> of branch b vs eta."""
+        key = ("avg_n", int(dim), int(freq_idx))
+        if key not in self._cache:
+            self._cache[key] = self._read(dim, freq_idx, "avg_n")
+        return self._cache[key]
+
+    def quasienergies(self, dim: int, freq_idx: int) -> np.ndarray:
+        """(n_amp, dim), branch-ordered, in (-omega_d/2, omega_d/2] (2*pi*GHz)."""
+        return self._read(dim, freq_idx, "quasienergies")
+
+    def branch_order(self, dim: int, freq_idx: int) -> np.ndarray:
+        return self._read(dim, freq_idx, "branch_order")
+
+    def tracked_modes(self, dim: int, freq_idx: int) -> np.ndarray:
+        """(n_amp, n_tracked, dim)."""
+        return self._read(dim, freq_idx, "tracked_modes")
+
+    def has_all_modes(self, dim: int) -> bool:
+        with h5py.File(self._any_file(dim), "r") as f:
+            return "all_modes" in f["results"]
+
+    def branch_modes(self, dim: int, freq_idx: int, branch: int) -> np.ndarray:
+        """(n_amp, dim) = <j|branch> for every eta: from all_modes, or tracked_modes."""
+        path, w = self._locate(dim, freq_idx)
+        return read_branch_modes(path, w, branch)
+
+    def modes_at_amp(self, dim: int, freq_idx: int, amp_idx: int) -> np.ndarray:
+        """(dim, dim) = [branch, j], all branches at one eta (needs all_modes)."""
+        path, w = self._locate(dim, freq_idx)
+        return read_modes_at_amp(path, w, amp_idx)
+
+    def all_modes(self, dim: int, freq_idx: int) -> np.ndarray:
+        """(n_amp, dim, dim) = [eta, branch, j] for one drive frequency (needs all_modes)."""
+        return self._read(dim, freq_idx, "all_modes")
+
+    def eta_max(self) -> dict:
+        """eta_max saved by the sweep: {heuristic: (n_dim, n_freq, n_tracked)} for
+        self.dims(), on the global frequency axis."""
+        if "eta_max" not in self._cache:
+            dims, n_freq, em = self.dims(), self.n_freq(), {}
+            for i, d in enumerate(dims):
+                for path in self.parts[int(d)].values():
+                    idx = self._file_freq_index(path)
+                    with h5py.File(path, "r") as f:
+                        for k, ds in f["results/eta_max"].items():
+                            if k.endswith("__idx"):
+                                continue
+                            if k not in em:
+                                em[k] = np.full((len(dims), n_freq, ds.shape[-1]), np.nan)
+                            em[k][i, idx] = ds[()]
+            self._cache["eta_max"] = em
+        return self._cache["eta_max"]
+
+    def solver(self, dim: int) -> dict:
+        """Solver diagnostics of one dim, parts merged: per-frequency arrays on the global
+        frequency axis; max_steps_used / grid_retries = max, n_clash_resolved = sum,
+        timings: 'wall' = slowest part, 'gpu' = sum over parts; device_kind per part."""
+        key = ("solver", int(dim))
+        if key in self._cache:
+            return self._cache[key]
+        n_freq, out = self.n_freq(), {"timings_wall": {}, "timings_gpu": {}, "device_kind": []}
+        for path in self.parts[int(dim)].values():
+            idx = self._file_freq_index(path)
+            with h5py.File(path, "r") as f:
+                s = f["solver"]
+                for k in _SOLVER_PER_FREQ:
+                    if k in s:
+                        out.setdefault(k, np.full(n_freq, np.nan))[idx] = s[k][()]
+                out["max_steps_used"] = max(out.get("max_steps_used", 0), int(s["max_steps_used"][()]))
+                out["grid_retries"] = max(out.get("grid_retries", 0), int(s["grid_retries"][()]))
+                out["n_clash_resolved"] = out.get("n_clash_resolved", 0) + int(s["n_clash_resolved"][()])
+                out["all_finite"] = out.get("all_finite", True) and bool(s["all_finite"][()])
+                for k in ("amp_chunk", "freq_chunk", "n_freq_batches", "atol", "rtol", "method",
+                          "default_eigh", "retry_eigh", "jax_compat"):
+                    if k in s:
+                        out[k] = _decode(s[k])
+                for k, v in s["timings"].items():
+                    out["timings_wall"][k] = max(out["timings_wall"].get(k, 0.0), float(v[()]))
+                    out["timings_gpu"][k] = out["timings_gpu"].get(k, 0.0) + float(v[()])
+                out["device_kind"].append(json.loads(f.attrs["meta_json"]).get("device_kind", "?"))
+        self._cache[key] = out
+        return out
+
+
+# ----------------------------------------------------------------------------------------
+# A set of device points: Sweep (flux points of fluxonium_dim_sweep.sh) and Collection
+# ((omega_0, gamma_0, beta, flux) points of s050_fluxonium_gamma_beta_sweep.sh)
+# ----------------------------------------------------------------------------------------
+# PointData methods available as <set>.<method>(point, ...)
+_PER_POINT = ("dims", "partial_dims", "point_info", "config", "meta", "system", "drive",
+              "eta_units", "f_d_GHz", "truncation", "convergence", "avg_n", "quasienergies", "branch_order",
+              "tracked_modes", "has_all_modes", "branch_modes", "modes_at_amp", "all_modes",
+              "eta_max", "solver", "_locate")
+
+AXIS_LABELS = {"omega0": "omega_0/2pi [GHz]", "gamma0": "gamma_0", "beta": "beta",
+               "flux": "flux [Phi_0]"}
+AXIS_TEX = {"omega0": r"$\omega_0/2\pi$ [GHz]", "gamma0": r"$\gamma_0$", "beta": r"$\beta$",
+            "flux": r"flux [$\Phi_0$]"}
+
+
+class _PointSet:
+    """Common interface of Sweep and Collection. A device point is identified by a key
+    (a flux value for Sweep, a Point for Collection); every PointData method is available
+    with the point as first argument, e.g. s.avg_n(point, dim, freq_idx)."""
+
+    AXES: tuple[str, ...] = ()
+    _pd: dict
+
+    def _key(self, point):
+        raise NotImplementedError
+
+    def point_data(self, point) -> PointData:
+        return self._pd[self._key(point)]
+
+    def point_values(self, point) -> dict:
+        raise NotImplementedError
+
+    @property
+    def points(self) -> list:
+        """Device points with at least one completed dim (sorted)."""
+        return [p for p in self._pd if self._pd[p].dims().size]
+
+    def axes(self, available: bool = True) -> dict[str, np.ndarray]:
+        """{axis: sorted distinct values} over the available (or all requested) points."""
+        pts = self.points if available else list(self._pd)
+        return {a: np.array(sorted({self.point_values(p)[a] for p in pts})) for a in self.AXES}
+
+    @property
+    def varying_axes(self) -> list[str]:
+        """Axes with more than one value among the available points."""
+        return [a for a, v in self.axes().items() if len(v) > 1]
+
+    def point_label(self, point, axes=None) -> str:
+        v = self.point_values(self._key(point))
+        axes = axes or self.AXES
+        sym = {"omega0": "w0/2pi", "gamma0": "g0", "beta": "b", "flux": "flux"}
+        return ", ".join(f"{sym[a]}={v[a]:g}" for a in axes)
+
+    def find(self, **values):
+        """The available point nearest to the given axis values (missing axes: any value).
+        Distances are measured in units of each axis' range."""
+        if not self.points:
+            raise FileNotFoundError("no completed points")
+        ax = self.axes()
+        bad = set(values) - set(self.AXES)
+        if bad:
+            raise KeyError(f"unknown axes {bad}; axes are {self.AXES}")
+
+        def dist(p):
+            pv = self.point_values(p)
+            return sum(((pv[a] - float(x)) / (np.ptp(ax[a]) or 1.0)) ** 2 for a, x in values.items())
+        return min(self.points, key=dist)
+
+    @property
+    def eta(self) -> np.ndarray:
+        """The eta grid, if all points share one; ValueError otherwise (e.g. ETA_UNITS="n_zpf":
+        every point has its own grid, use .drive(point)["eta"])."""
+        grids = [self.point_data(p).eta for p in self.points]
+        if any(g.shape != grids[0].shape or not np.allclose(g, grids[0], rtol=1e-12, atol=0)
+               for g in grids[1:]):
+            raise ValueError("the device points have different eta grids (eta in units of n_zpf?); "
+                             "use .drive(point)['eta'] for one point")
+        return grids[0]
+
+    def n_freq(self, point=None) -> int:
+        return self.point_data(self.points[0] if point is None else point).n_freq()
+
+    def tracked(self, point=None) -> list[int]:
+        return self.point_data(self.points[0] if point is None else point).tracked()
+
+
+def _delegate(name):
+    def f(self, point, *args, **kwargs):
+        return getattr(self.point_data(point), name)(*args, **kwargs)
+    f.__name__ = name
+    f.__doc__ = getattr(PointData, name).__doc__
+    return f
+
+
+for _name in _PER_POINT:
+    setattr(_PointSet, _name, _delegate(_name))
+
+
+class Sweep(_PointSet):
+    """Everything in one data folder of fluxonium_dim_sweep.sh,
+    $SAVE_ROOT/$RUN_NAME/<job name>_<array job id>/ (device points = flux values).
 
         sw = Sweep("<data folder>")
         sw.describe()                       # device, sweep lists, solver, job, code, status
@@ -313,11 +643,11 @@ class Sweep:
         sw.branch_modes(flux, dim, freq_idx, branch)   # (n_amp, dim) = <j|branch>
 
     freq_idx is always the GLOBAL index into the run's drive frequencies (the sorted
-    OMEGA_D_VALUES); when the frequencies were split over FREQ_TASKS jobs (files
-    dim_XXXX_fpartKKKofNNN.h5) the right file is found automatically. A dim counts as done
-    when all its frequency parts are complete. Also works with an older layout (a folder
-    with EL.._F.. subfolders, or a single flux folder holding dim_XXXX.h5 files).
+    OMEGA_D_VALUES). Also works with an older layout (a folder with EL.._F.. subfolders,
+    or a single flux folder holding dim_XXXX.h5 files).
     """
+
+    AXES = ("flux",)
 
     def __init__(self, data_dir: str):
         self.data_dir = os.path.abspath(os.path.expanduser(str(data_dir)))
@@ -337,25 +667,15 @@ class Sweep:
                     + "\n  ".join(inner)) if inner else ""
             raise FileNotFoundError(f"no sweep data in {self.data_dir}{hint}")
 
-        self._parts: dict[float, dict[int, dict[int, str]]] = {}   # flux -> dim -> part -> path
-        self._n_parts: dict[float, int] = {}
-        self.flux_dirs: dict[float, str] = {}
+        n_hint = int((self.info or {}).get("array", {}).get("freq_tasks", 1))
         folder_flux = {v: float(k) for k, v in (self.info or {}).get("flux_folders", {}).items()}
+        found: dict[float, PointData] = {}
+        self.flux_dirs: dict[float, str] = {}
         for d in subdirs:
-            parts: dict[int, dict[int, str]] = {}
-            n_parts = None
-            for q in glob.glob(os.path.join(d, "dim_*.h5")):
-                m = _DIM_RE.match(os.path.basename(q))
-                if not m or not _is_complete(q):
-                    continue
-                k, n = (int(m.group(2)), int(m.group(3))) if m.group(2) else (0, 1)
-                if n_parts is not None and n != n_parts:
-                    raise ValueError(f"{d} mixes files split into {n_parts} and {n} frequency parts")
-                n_parts = n
-                parts.setdefault(int(m.group(1)), {})[k] = q
+            pd = PointData(d, n_hint)
             flux = None
-            if parts:
-                with h5py.File(next(iter(next(iter(parts.values())).values())), "r") as f:
+            if pd.parts:
+                with h5py.File(pd._any_file(next(iter(pd.parts))), "r") as f:
                     flux = float(json.loads(f.attrs["config_json"])["flux"])
             elif os.path.basename(d) in folder_flux:
                 flux = folder_flux[os.path.basename(d)]
@@ -365,207 +685,39 @@ class Sweep:
             if flux is None:
                 continue
             self.flux_dirs[flux] = d
-            self._parts[flux] = {dm: parts[dm] for dm in sorted(parts)}
-            self._n_parts[flux] = n_parts or int((self.info or {}).get("array", {}).get("freq_tasks", 1))
+            found[flux] = pd
         self.flux_dirs = dict(sorted(self.flux_dirs.items()))
-        self._cache: dict = {}
+        self._pd = {fl: found[fl] for fl in self.flux_dirs}
+
+    def _key(self, point) -> float:
+        fl = float(point)
+        if fl in self._pd:
+            return fl
+        near = [k for k in self._pd if np.isclose(k, fl, rtol=0, atol=1e-12)]
+        if near:
+            return near[0]
+        raise KeyError(f"flux {point} is not in this sweep ({list(self._pd)})")
+
+    def point_values(self, point) -> dict:
+        return {"flux": float(point)}
 
     # ---------------------------------------------------------------- bookkeeping ------
     @property
     def fluxes(self) -> list[float]:
         """Flux values with at least one completed dim."""
-        return [fl for fl in self.flux_dirs if self.dims(fl).size]
+        return self.points
 
     def nearest_flux(self, flux: float) -> float:
         return min(self.fluxes, key=lambda f: abs(f - flux))
 
-    def dims(self, flux: float) -> np.ndarray:
-        """Dims whose frequency parts are all complete."""
-        n = self._n_parts[flux]
-        return np.array([d for d, p in self._parts[flux].items() if len(p) == n], dtype=int)
-
-    def requested_dims(self) -> list[int]:
+    def requested_dims(self, point=None) -> list[int]:
         if self.info:
             return [int(d) for d in self.info["dims"]]
         for fl in self.flux_dirs:
             man = os.path.join(self.flux_dirs[fl], "run_manifest.json")
             if os.path.exists(man):
                 return list(json.load(open(man))["dims"])
-        return sorted({d for p in self._parts.values() for d in p})
-
-    def _any_file(self, flux: float, dim: int | None = None) -> str:
-        dims = self.dims(flux) if dim is None else [dim]
-        if len(dims) == 0:
-            raise FileNotFoundError(f"no completed dims for flux {flux}")
-        return self._parts[flux][int(dims[-1])][0]
-
-    def config(self, flux: float) -> dict:
-        """CLI configuration of the Python script (all parameters, see config_json)."""
-        with h5py.File(self._any_file(flux), "r") as f:
-            return json.loads(f.attrs["config_json"])
-
-    def meta(self, flux: float, dim: int | None = None) -> dict:
-        """Software versions, GPU, node and SLURM ids of the job that computed a file."""
-        with h5py.File(self._any_file(flux, dim), "r") as f:
-            return json.loads(f.attrs["meta_json"])
-
-    def _file_freq_index(self, path: str) -> np.ndarray:
-        key = ("fidx", path)
-        if key not in self._cache:
-            with h5py.File(path, "r") as f:
-                self._cache[key] = (f["drive/freq_index"][()] if "freq_index" in f["drive"]
-                                    else np.arange(len(f["drive/omega_d"])))
-        return self._cache[key]
-
-    def _locate(self, flux: float, dim: int, freq_idx: int) -> tuple[str, int]:
-        """(file, index in that file) of a global drive-frequency index."""
-        for path in self._parts[flux][int(dim)].values():
-            loc = np.flatnonzero(self._file_freq_index(path) == freq_idx)
-            if loc.size:
-                return path, int(loc[0])
-        raise IndexError(f"frequency index {freq_idx} not found for flux {flux}, dim {dim}")
-
-    # ---------------------------------------------------------------- system / drive ---
-    def system(self, flux: float) -> dict:
-        """Device parameters and derived quantities (2*pi*GHz), incl. evals_full."""
-        key = ("system", flux)
-        if key not in self._cache:
-            with h5py.File(self._any_file(flux), "r") as f:
-                self._cache[key] = {k: _decode(v) for k, v in f["system"].items()}
-        return self._cache[key]
-
-    def drive(self, flux: float) -> dict:
-        """The full drive grid of the run (all frequency parts merged):
-        omega_d_values, omega_d, f_d_GHz, omega_d_over_omega_q/_p (n_freq,), eta (n_amp,),
-        epsilon (n_amp, n_freq), omega_d_reference, drive, hamiltonian."""
-        key = ("drive", flux)
-        if key not in self._cache:
-            dim = int(self.dims(flux)[-1])
-            out = {}
-            for path in self._parts[flux][dim].values():
-                with h5py.File(path, "r") as f:
-                    g = f["drive"]
-                    idx = self._file_freq_index(path)
-                    n_tot = int(g["n_freq_total"][()]) if "n_freq_total" in g else len(idx)
-                    for k in ("omega_d_values", "omega_d", "f_d_GHz", "omega_d_over_omega_q",
-                              "omega_d_over_omega_p"):
-                        out.setdefault(k, np.full(n_tot, np.nan))[idx] = g[k][()]
-                    eps = g["epsilon"][()]
-                    out.setdefault("epsilon", np.full((eps.shape[0], n_tot), np.nan))[:, idx] = eps
-                    for k in ("eta", "omega_d_reference", "drive", "hamiltonian"):
-                        out[k] = _decode(g[k])
-            self._cache[key] = out
-        return self._cache[key]
-
-    def f_d_GHz(self, flux: float) -> np.ndarray:
-        return self.drive(flux)["f_d_GHz"]
-
-    @property
-    def eta(self) -> np.ndarray:
-        return self.drive(self.fluxes[0])["eta"]
-
-    def n_freq(self, flux: float | None = None) -> int:
-        return len(self.drive(self.fluxes[0] if flux is None else flux)["omega_d"])
-
-    def tracked(self, flux: float | None = None) -> list[int]:
-        with h5py.File(self._any_file(self.fluxes[0] if flux is None else flux), "r") as f:
-            return [int(b) for b in f["results/tracked_branches"][()]]
-
-    def truncation(self, flux: float, dim: int) -> dict:
-        """H0_evals (dim,) and charge_op (dim, dim) actually simulated."""
-        with h5py.File(self._parts[flux][int(dim)][0], "r") as f:
-            return {k: f["truncation"][k][()] for k in ("H0_evals", "charge_op")}
-
-    def convergence(self, flux: float) -> dict | None:
-        with h5py.File(self._any_file(flux), "r") as f:
-            return {k: v[()] for k, v in f["convergence"].items()} if "convergence" in f else None
-
-    # ---------------------------------------------------------------- results -----------
-    def _read(self, flux, dim, freq_idx, name, *index):
-        path, w = self._locate(flux, dim, freq_idx)
-        with h5py.File(path, "r") as f:
-            return f["results"][name][(w,) + index]
-
-    def avg_n(self, flux: float, dim: int, freq_idx: int) -> np.ndarray:
-        """(n_amp, dim): <N> of branch b vs eta."""
-        key = ("avg_n", flux, int(dim), int(freq_idx))
-        if key not in self._cache:
-            self._cache[key] = self._read(flux, dim, freq_idx, "avg_n")
-        return self._cache[key]
-
-    def quasienergies(self, flux: float, dim: int, freq_idx: int) -> np.ndarray:
-        """(n_amp, dim), branch-ordered, in (-omega_d/2, omega_d/2] (2*pi*GHz)."""
-        return self._read(flux, dim, freq_idx, "quasienergies")
-
-    def branch_order(self, flux: float, dim: int, freq_idx: int) -> np.ndarray:
-        return self._read(flux, dim, freq_idx, "branch_order")
-
-    def tracked_modes(self, flux: float, dim: int, freq_idx: int) -> np.ndarray:
-        """(n_amp, n_tracked, dim)."""
-        return self._read(flux, dim, freq_idx, "tracked_modes")
-
-    def has_all_modes(self, flux: float, dim: int) -> bool:
-        with h5py.File(self._parts[flux][int(dim)][0], "r") as f:
-            return "all_modes" in f["results"]
-
-    def branch_modes(self, flux: float, dim: int, freq_idx: int, branch: int) -> np.ndarray:
-        """(n_amp, dim) = <j|branch> for every eta: from all_modes, or tracked_modes."""
-        path, w = self._locate(flux, dim, freq_idx)
-        return read_branch_modes(path, w, branch)
-
-    def modes_at_amp(self, flux: float, dim: int, freq_idx: int, amp_idx: int) -> np.ndarray:
-        """(dim, dim) = [branch, j], all branches at one eta (needs all_modes)."""
-        path, w = self._locate(flux, dim, freq_idx)
-        return read_modes_at_amp(path, w, amp_idx)
-
-    def all_modes(self, flux: float, dim: int, freq_idx: int) -> np.ndarray:
-        """(n_amp, dim, dim) = [eta, branch, j] for one drive frequency (needs all_modes)."""
-        return self._read(flux, dim, freq_idx, "all_modes")
-
-    def eta_max(self, flux: float) -> dict:
-        """eta_max saved by the sweep: {heuristic: (n_dim, n_freq, n_tracked)} for
-        self.dims(flux), on the global frequency axis."""
-        key = ("eta_max", flux)
-        if key not in self._cache:
-            dims, n_freq, em = self.dims(flux), self.n_freq(flux), {}
-            for i, d in enumerate(dims):
-                for path in self._parts[flux][int(d)].values():
-                    idx = self._file_freq_index(path)
-                    with h5py.File(path, "r") as f:
-                        for k, ds in f["results/eta_max"].items():
-                            if k.endswith("__idx"):
-                                continue
-                            if k not in em:
-                                em[k] = np.full((len(dims), n_freq, ds.shape[-1]), np.nan)
-                            em[k][i, idx] = ds[()]
-            self._cache[key] = em
-        return self._cache[key]
-
-    def solver(self, flux: float, dim: int) -> dict:
-        """Solver diagnostics of one dim, parts merged: per-frequency arrays on the global
-        frequency axis; max_steps_used / grid_retries = max, n_clash_resolved = sum,
-        timings: 'wall' = slowest part, 'gpu' = sum over parts; device_kind per part."""
-        n_freq, out = self.n_freq(flux), {"timings_wall": {}, "timings_gpu": {}, "device_kind": []}
-        for path in self._parts[flux][int(dim)].values():
-            idx = self._file_freq_index(path)
-            with h5py.File(path, "r") as f:
-                s = f["solver"]
-                for k in _SOLVER_PER_FREQ:
-                    if k in s:
-                        out.setdefault(k, np.full(n_freq, np.nan))[idx] = s[k][()]
-                out["max_steps_used"] = max(out.get("max_steps_used", 0), int(s["max_steps_used"][()]))
-                out["grid_retries"] = max(out.get("grid_retries", 0), int(s["grid_retries"][()]))
-                out["n_clash_resolved"] = out.get("n_clash_resolved", 0) + int(s["n_clash_resolved"][()])
-                out["all_finite"] = out.get("all_finite", True) and bool(s["all_finite"][()])
-                for k in ("amp_chunk", "freq_chunk", "n_freq_batches", "atol", "rtol", "method",
-                          "default_eigh", "retry_eigh", "jax_compat"):
-                    if k in s:
-                        out[k] = _decode(s[k])
-                for k, v in s["timings"].items():
-                    out["timings_wall"][k] = max(out["timings_wall"].get(k, 0.0), float(v[()]))
-                    out["timings_gpu"][k] = out["timings_gpu"].get(k, 0.0) + float(v[()])
-                out["device_kind"].append(json.loads(f.attrs["meta_json"]).get("device_kind", "?"))
-        return out
+        return sorted({d for p in self._pd.values() for d in p.parts})
 
     # ---------------------------------------------------------------- overview ----------
     def status(self) -> list[dict]:
@@ -573,12 +725,11 @@ class Sweep:
         req = self.requested_dims()
         rows = []
         for fl, d in self.flux_dirs.items():
-            n = self._n_parts[fl]
-            done = [dm for dm, p in self._parts[fl].items() if len(p) == n]
-            partial = {dm: sorted(p) for dm, p in self._parts[fl].items() if len(p) < n}
-            rows.append({"flux": fl, "folder": os.path.basename(d), "requested": len(req),
+            pd = self._pd[fl]
+            done = pd.dims().tolist()
+            rows.append({"flux": fl, "point": fl, "folder": os.path.basename(d), "requested": len(req),
                          "complete": len(done), "missing": sorted(set(req) - set(done)),
-                         "parts_done_of_partial": partial, "freq_parts": n})
+                         "parts_done_of_partial": pd.partial_dims(), "freq_parts": pd.n_parts})
         return rows
 
     def describe(self, flux: float | None = None) -> None:
@@ -609,19 +760,7 @@ class Sweep:
         print(f"  at flux {fl:g}: omega_q/2pi={g('omega_q'):.6f} GHz, alpha/2pi={g('alpha') * 1e3:.3f} MHz, "
               f"omega_p/2pi={g('omega_p'):.6f} GHz, n_zpf={float(s['n_zpf']):.4f}, "
               f"phi_min={float(s['phi_min']):.4g}, gamma={float(s['gamma']):.3f}")
-        print(f"Drive: {dr['hamiltonian']}; eta {dr['eta'][0]:g}..{dr['eta'][-1]:g} "
-              f"({len(dr['eta'])} pts); {len(dr['omega_d'])} frequencies, values in units of "
-              f"{dr['omega_d_reference']}: {np.round(dr['omega_d_values'], 6).tolist()}")
-        print(f"  f_d [GHz] at flux {fl:g}: {np.round(dr['f_d_GHz'], 5).tolist()}")
-        print(f"Dims requested ({len(self.requested_dims())}): {self.requested_dims()}")
-        print(f"Solver: atol={c['atol']}, rtol={c['rtol']}, max_steps>={c['max_steps']}, "
-              f"eigh default={c['default_eigh']} retry={c['retry_eigh']}; tracked branches "
-              f"{self.tracked(fl)}; all_modes={c['save_all_modes']} (max dim "
-              f"{c['save_all_modes_max_dim'] or 'all'}, {c['modes_dtype']})")
-        m = self.meta(fl)
-        print(f"Software (dim {int(self.dims(fl)[-1])}): script v{m.get('script_version')}, jax "
-              f"{m.get('jax')}, dynamiqs {m.get('dynamiqs')}, eigh {m.get('jax_compat')}, "
-              f"{m.get('device_kind')} on {m.get('hostname')}")
+        _describe_drive_solver(self, fl, self.requested_dims())
         print("Status:")
         for r in self.status():
             line = f"  flux {r['flux']:8.4f}: {r['complete']:3d}/{r['requested']} dims complete"
@@ -632,6 +771,228 @@ class Sweep:
             if r["parts_done_of_partial"]:
                 line += f"; frequency parts done so far: {r['parts_done_of_partial']}"
             print(line)
+
+
+def _describe_drive_solver(ps: _PointSet, pt, dims_requested) -> None:
+    c, dr, eu = ps.config(pt), ps.drive(pt), ps.eta_units(pt)
+    if eu["units"] == "n_zpf":
+        eta_txt = (f"eta {c['eta_start_in_units']:g}..{c['eta_end_in_units']:g} x n_zpf of each point "
+                   f"(here n_zpf={eu['scale']:.4f}: {dr['eta'][0]:.4g}..{dr['eta'][-1]:.4g})")
+    else:
+        eta_txt = f"eta {dr['eta'][0]:g}..{dr['eta'][-1]:g}"
+    print(f"Drive: {dr['hamiltonian']}; {eta_txt} "
+          f"({len(dr['eta'])} pts); {len(dr['omega_d'])} frequencies, values in units of "
+          f"{dr['omega_d_reference']}: {np.round(dr['omega_d_values'], 6).tolist()}")
+    print(f"  f_d [GHz] at {ps.point_label(pt)}: {np.round(dr['f_d_GHz'], 5).tolist()}")
+    print(f"Dims requested ({len(dims_requested)}): {list(dims_requested)}")
+    print(f"Solver: atol={c['atol']}, rtol={c['rtol']}, max_steps>={c['max_steps']}, "
+          f"eigh default={c['default_eigh']} retry={c['retry_eigh']}; tracked branches "
+          f"{ps.tracked(pt)}; all_modes={c['save_all_modes']} (max dim "
+          f"{c['save_all_modes_max_dim'] or 'all'}, {c['modes_dtype']})")
+    m = ps.meta(pt)
+    print(f"Software (dim {int(ps.dims(pt)[-1])}): script {m.get('script', 'fluxonium_dim_sweep.py')} v{m.get('script_version')}, "
+          f"jax {m.get('jax')}, dynamiqs {m.get('dynamiqs')}, eigh {m.get('jax_compat')}, "
+          f"{m.get('device_kind')} on {m.get('hostname')}")
+
+
+# ----------------------------------------------------------------------------------------
+# A collection of s050_fluxonium_gamma_beta_sweep.sh submissions
+# ----------------------------------------------------------------------------------------
+class Point(NamedTuple):
+    """A device point of fluxonium_gamma_beta_sweep (omega0 in GHz, flux in Phi_0)."""
+    omega0: float
+    gamma0: float
+    beta: float
+    flux: float
+
+
+def _read_points_file(path: str) -> list[tuple[Point, str]]:
+    out = []
+    for ln in open(path).read().splitlines():
+        ln = ln.split("#", 1)[0].strip()
+        if ln:
+            tag, w, g, b, f = ln.split()
+            out.append((Point(float(w), float(g), float(b), float(f)), tag))
+    return out
+
+
+def _read_settings(path: str) -> dict:
+    out = {}
+    if os.path.exists(path):
+        for ln in open(path).read().splitlines():
+            if ln and not ln.startswith("#") and "=" in ln:
+                k, v = ln.split("=", 1)
+                out[k] = v
+    return out
+
+
+class Collection(_PointSet):
+    """All submissions of s050_fluxonium_gamma_beta_sweep.sh in one collection
+    ($SAVE_ROOT/$RUN_NAME), i.e. every device point computed so far.
+
+        col = Collection("<collection folder>")      # or open_data(...)
+        col.describe()
+        col.points                                   # [Point(omega0, gamma0, beta, flux), ...]
+        col.axes()                                   # {'gamma0': array([...]), 'beta': ...}
+        p = col.find(gamma0=20, beta=0.75)           # nearest computed point
+        col.avg_n(p, dim, freq_idx), col.eta_max(p), col.system(p), ...
+
+    Given a single submission folder, only that submission is used. When several
+    submissions computed the same point (--recompute), the newest one with at least one
+    completed dim is used; `submissions=[names]` restricts the collection to some of them.
+    """
+
+    AXES = ("omega0", "gamma0", "beta", "flux")
+
+    def __init__(self, path: str, submissions: list[str] | None = None):
+        path = os.path.abspath(os.path.expanduser(str(path)))
+        if not os.path.isdir(path):
+            raise FileNotFoundError(path)
+        if os.path.exists(os.path.join(path, "points.txt")):     # one submission folder
+            self.root, only = os.path.dirname(path), [os.path.basename(path)]
+        else:
+            self.root, only = path, submissions
+        self.settings = _read_settings(os.path.join(self.root, "collection_settings.sh"))
+
+        subs = []
+        for pf in glob.glob(os.path.join(self.root, "*", "points.txt")):
+            sd = os.path.dirname(pf)
+            name = os.path.basename(sd)
+            if only and name not in only:
+                continue
+            ip = os.path.join(sd, "sweep_info.json")
+            info = json.load(open(ip)) if os.path.exists(ip) else {}
+            subs.append({"name": name, "dir": sd, "info": info, "points": _read_points_file(pf),
+                         "submitted": info.get("submitted", ""),
+                         "job": info.get("array_job_id", ""),
+                         "code": info.get("code", {}).get("id", "?"),
+                         "dims": [int(d) for d in info.get("dims", [])],
+                         "freq_tasks": int(info.get("array", {}).get("freq_tasks", 1))})
+        if not subs:
+            raise FileNotFoundError(f"no fluxonium_gamma_beta_sweep submissions in {self.root}"
+                                    + (f" named {only}" if only else ""))
+        subs.sort(key=lambda s: (s["submitted"], s["name"]))
+        self.submissions = subs
+
+        cands: dict[Point, list[tuple[dict, PointData]]] = {}
+        for s in subs:
+            for pt, tag in s["points"]:
+                cands.setdefault(pt, []).append((s, PointData(os.path.join(s["dir"], tag), s["freq_tasks"])))
+        self._pd, self.source, self.duplicates = {}, {}, {}
+        for pt in sorted(cands):
+            done = [c for c in cands[pt] if c[1].dims().size]
+            s, pd = (done or cands[pt])[-1]                     # newest (with results)
+            self._pd[pt], self.source[pt] = pd, s
+            if len(cands[pt]) > 1:
+                self.duplicates[pt] = [c[0]["name"] for c in cands[pt]]
+
+    def _key(self, point) -> Point:
+        if isinstance(point, dict):
+            point = Point(**point)
+        pt = Point(*(float(x) for x in point))
+        if pt in self._pd:
+            return pt
+        for k in self._pd:
+            if np.allclose(k, pt, rtol=1e-9, atol=1e-12):
+                return k
+        raise KeyError(f"{pt} is not in this collection (use .find(...) for the nearest point)")
+
+    def point_values(self, point) -> dict:
+        return self._key(point)._asdict()
+
+    def requested_dims(self, point) -> list[int]:
+        return self.source[self._key(point)]["dims"]
+
+    def circuit(self, point) -> dict:
+        """EJ, EC, EL [GHz] of a point (computed from omega0, gamma0, beta)."""
+        p = self._key(point)
+        EC = p.omega0 / p.gamma0
+        EL = p.omega0 * p.gamma0 / (8 * (1 + p.beta))
+        return {"EJ": p.beta * EL, "EC": EC, "EL": EL}
+
+    def converged_in_cutoff(self, point, tol: float = 1e-6) -> bool | None:
+        """Truncated operators converged in the oscillator cutoff (None if not checked)."""
+        info = self.point_info(point)
+        c = (info or {}).get("convergence")
+        if c is None:
+            conv = self.convergence(point) if self.dims(point).size else None
+            if conv is None:
+                return None
+            c = {"max_abs_dE": float(conv["max_abs_dE"]), "max_abs_dn": float(conv["max_abs_dn"])}
+        return bool(c["max_abs_dE"] / (2 * np.pi) <= tol and c["max_abs_dn"] <= tol)
+
+    # ---------------------------------------------------------------- overview ----------
+    def status(self) -> list[dict]:
+        """One row per requested point: source submission, dims complete / requested."""
+        rows = []
+        for pt, pd in self._pd.items():
+            req = self.requested_dims(pt)
+            done = pd.dims().tolist()
+            rows.append({"point": pt, "submission": self.source[pt]["name"],
+                         "requested": len(req), "complete": len(done),
+                         "missing": sorted(set(req) - set(done)),
+                         "parts_done_of_partial": pd.partial_dims(), "freq_parts": pd.n_parts})
+        return rows
+
+    def describe(self, max_rows: int = 60) -> None:
+        print(f"collection {self.root}")
+        if self.settings:
+            print("  shared settings: " + ", ".join(f"{k}={v}" for k, v in self.settings.items()))
+        print(f"  {len(self.submissions)} submission(s):")
+        for s in self.submissions:
+            n_done = sum(1 for pt, _ in s["points"] if self.source.get(pt) is s and self._pd[pt].dims().size)
+            print(f"    {s['name']:28s} job {s['job']:>10s}  {s['submitted'][:19]:19s}  "
+                  f"{len(s['points']):4d} points ({n_done} with results used)  code {s['code']}")
+        codes = {s["code"] for s in self.submissions}
+        if len(codes) > 1:
+            print(f"  NOTE: the submissions ran {len(codes)} different code versions (see code/git_info.txt)")
+        if self.duplicates:
+            print(f"  {len(self.duplicates)} point(s) were computed by several submissions; the newest "
+                  f"with results is used (Collection(path, submissions=[...]) to choose)")
+        rows = self.status()
+        n_full = sum(r["complete"] == r["requested"] for r in rows)
+        n_some = sum(0 < r["complete"] < r["requested"] for r in rows)
+        print(f"  {len(rows)} device points requested: {n_full} complete, {n_some} partly, "
+              f"{len(rows) - n_full - n_some} without results yet")
+        for a, v in self.axes(available=False).items():
+            va = self.axes()[a]
+            print(f"    {AXIS_LABELS[a]:18s} requested {np.round(v, 6).tolist()}"
+                  + (f"  (with results: {np.round(va, 6).tolist()})" if not np.array_equal(v, va) else ""))
+        if not self.points:
+            return
+        pt = self.points[0]
+        s = self.system(pt)
+        g = lambda k: float(s[k]) / (2 * np.pi)
+        print(f"Example point {self.point_label(pt)}: EJ={g('EJ'):.4f}, EC={g('EC'):.4f}, "
+              f"EL={g('EL'):.4f} GHz; at its flux omega_q/2pi={g('omega_q'):.6f} GHz, "
+              f"omega_p/2pi={g('omega_p'):.6f} GHz, n_zpf={float(s['n_zpf']):.4f}; cutoff "
+              f"{int(s['cutoff'])}")
+        _describe_drive_solver(self, pt, self.requested_dims(pt))
+        print("Status (dims complete / requested):")
+        for r in rows[:max_rows]:
+            line = (f"  {self.point_label(r['point']):42s} {r['complete']:3d}/{r['requested']:<3d}"
+                    f" [{r['submission']}]")
+            conv = self.converged_in_cutoff(r["point"]) if r["complete"] else None
+            if conv is False:
+                line += "  NOT CONVERGED IN CUTOFF"
+            if 0 < len(r["missing"]) <= 8:
+                line += f"  missing {r['missing']}"
+            if r["parts_done_of_partial"]:
+                line += f"  partial {r['parts_done_of_partial']}"
+            print(line)
+        if len(rows) > max_rows:
+            print(f"  ... ({len(rows) - max_rows} more; see .status())")
+
+
+def open_data(path: str):
+    """Sweep (fluxonium_dim_sweep data folder) or Collection (fluxonium_gamma_beta_sweep
+    collection or submission folder), whichever `path` is."""
+    path = os.path.abspath(os.path.expanduser(str(path)))
+    if (os.path.exists(os.path.join(path, "points.txt"))
+            or os.path.exists(os.path.join(path, "collection_settings.sh"))
+            or glob.glob(os.path.join(path, "*", "points.txt"))):
+        return Collection(path)
+    return Sweep(path)
 
 
 def _load_run(run_dir: str, load_modes: bool = False, dims=None) -> dict[int, dict]:

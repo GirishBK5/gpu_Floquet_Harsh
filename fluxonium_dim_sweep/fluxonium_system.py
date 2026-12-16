@@ -16,7 +16,10 @@ Conventions (identical to simple_floquet/code/rf_squid_trial.ipynb and misc_func
     * eta <-> eps conversion (misc_func.eta_to_eps):
           eps = |eta * (omega_d^2 - omega_p^2) / omega_d| / n_zpf
       with omega_p = sqrt(8 EC V''(phi_min)), phi_zpf = (2 EC / V''(phi_min))^(1/4),
-      n_zpf = 1 / (2 phi_zpf).
+      n_zpf = 1 / (2 phi_zpf), all at the device's flux (phi_min is the global minimum of
+      the potential at that flux).
+    * Alternative circuit parametrization (circuit_from_gamma_beta): beta = EJ/EL,
+      omega_0 = sqrt(8 EC EL (1+beta)) (= omega_p at flux 0), gamma_0 = sqrt(8 EL (1+beta)/EC).
 """
 from __future__ import annotations
 
@@ -72,6 +75,27 @@ def fluxonium_g_n(n: int, EJ: float, EC: float, EL: float, flux: float) -> float
     Vpp = fluxonium_V_deriv(2, phi_min, EJ, EL, flux)
     phi_zpf = (2 * EC / Vpp) ** 0.25
     return phi_zpf**n * fluxonium_V_deriv(n, phi_min, EJ, EL, flux) / math.factorial(n)
+
+
+# ----------------------------------------------------------------------------------------
+# (omega_0, gamma_0, beta) parametrization of the circuit
+# ----------------------------------------------------------------------------------------
+def circuit_from_gamma_beta(omega0: float, gamma0: float, beta: float) -> tuple[float, float, float]:
+    """(EJ, EC, EL) of the fluxonium with
+
+        beta    = EJ / EL
+        omega_0 = sqrt(8 EC EL (1 + beta)) = sqrt(8 EC (EL + EJ))   plasma frequency at flux 0
+        gamma_0 = sqrt(8 EL (1 + beta) / EC) = sqrt(8 (EL + EJ) / EC)
+
+    i.e. EC = omega_0 / gamma_0, EL = omega_0 gamma_0 / (8 (1 + beta)), EJ = beta EL.
+    The energies come out in the units of omega0 (GHz in, GHz out; 2*pi*GHz in, 2*pi*GHz out).
+    """
+    if omega0 <= 0 or gamma0 <= 0 or beta < 0:
+        raise ValueError(f"need omega0 > 0, gamma0 > 0, beta >= 0 (got {omega0}, {gamma0}, {beta})")
+    EC = omega0 / gamma0
+    EL = omega0 * gamma0 / (8.0 * (1.0 + beta))
+    EJ = beta * EL
+    return EJ, EC, EL
 
 
 # ----------------------------------------------------------------------------------------
@@ -161,6 +185,7 @@ class FluxoniumSystem:
             "gamma": 8 * n_zpf / phi_zpf,                            # = sqrt(8 Vpp / EC)
             "gamma_0": np.sqrt(8 * (self.EL + self.EJ) / self.EC),
             "beta": self.EJ / self.EL,
+            "omega_0": np.sqrt(8 * self.EC * (self.EL + self.EJ)),       # = omega_p at flux 0
             "g3": fluxonium_g_n(3, self.EJ, self.EC, self.EL, self.flux),
             "g4": fluxonium_g_n(4, self.EJ, self.EC, self.EL, self.flux),
             "omega_L": np.sqrt(8 * self.EL * self.EC),                # oscillator-basis freq

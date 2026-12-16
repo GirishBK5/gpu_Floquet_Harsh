@@ -1,20 +1,29 @@
 # Fluxonium Floquet branch analysis vs Hilbert-space size (GPU, Bouchet)
 
 GPU version of the "compare diff dim" study in `simple_floquet/code/rf_squid_trial.ipynb`, extended
-to sweeps over flux and drive frequency. It uses the collaborators' `floquet` package (parent
-directory) for the Floquet solve and the branch analysis. See `NOTES_floquet_gpu_package.md` for
-how that package works.
+to sweeps over flux and drive frequency, and (`fluxonium_gamma_beta_sweep`) over device parameters
+(ω₀, γ₀, β). It uses the collaborators' `floquet` package (parent directory) for the Floquet solve
+and the branch analysis. See `NOTES_floquet_gpu_package.md` for how that package works.
+
+There are two sweeps with the same physics, numerics and file format:
+* **`fluxonium_dim_sweep`**: one device (EJ, EC, EL), a list of flux values. One data folder per
+  submission.
+* **`fluxonium_gamma_beta_sweep`**: a grid of devices given by (ω₀, γ₀, β, flux), filled in over
+  several submissions into one *collection* (section below).
 
 | file | what |
 |---|---|
-| `fluxonium_dim_sweep_config.sh` | **all parameters**: run name, device, flux values, dims, drive frequencies, solver, output, SLURM split, environment |
+| `fluxonium_dim_sweep_config.sh` | **all parameters** of the single-device sweep: run name, device, flux values, dims, drive frequencies, solver, output, SLURM split, environment |
 | `fluxonium_dim_sweep.sh` | SLURM job script; `bash` it to submit itself as an array |
 | `fluxonium_dim_sweep.py` | main script: builds the fluxonium, solves the Floquet problem for every truncation `dim`, branch analysis, writes `dim_XXXX.h5` |
-| `plot_fluxonium_dim_sweep.ipynb` | loads a data folder and makes all plots, each with a drive-frequency slider (no JAX needed) |
+| `c050_fluxonium_gamma_beta_sweep_config.sh` | **all parameters** of the device-grid sweep (ω₀, γ₀, β, flux lists, …) |
+| `s050_fluxonium_gamma_beta_sweep.sh` | its SLURM script (collections, `--recompute`, `--resume`) |
+| `m050_fluxonium_gamma_beta_sweep.py` | its main script: loops over device points, using the solver of `fluxonium_dim_sweep.py` |
+| `p050_plot_fluxonium_dim_sweep.ipynb` | loads a data folder or a collection and makes all plots, with sliders for the drive frequency and the device parameters (no JAX needed) |
 | `check_env.py` | checks that a Python environment can run the sweep (the job runs it first) |
 | `jax_compat.py` | lets the `floquet` package run on older JAX (e.g. jax 0.6.2 in `gbk_conda_env`) |
-| `fluxonium_system.py` | fluxonium construction, truncation, η↔ε, drive grid, convergence check (numpy/scqubits) |
-| `analysis_utils.py` | η_max heuristics (ported from `p011`), `Sweep` (reads a whole data folder) |
+| `fluxonium_system.py` | fluxonium construction, (ω₀, γ₀, β) → (EJ, EC, EL), truncation, η↔ε, drive grid, convergence check (numpy/scqubits) |
+| `analysis_utils.py` | η_max heuristics (ported from `p011`); `Sweep` (a data folder), `Collection` (a gamma-beta collection), `open_data` (either) |
 | `validate_against_qutip.py` | PC check: this pipeline vs qutip `FloquetBasis` at a small dim |
 
 ## Physics (defaults = the rf_squid_trial device)
@@ -28,6 +37,9 @@ how that package works.
   ω_d is given as a multiple of ω_q (default, 0.35 as in rf_squid_trial), of ω_p, or in GHz
   (`OMEGA_D_REFERENCE`). These are exactly the old notebook's conventions; ε, ω_d, H0 and |n| were
   checked against its saved npz files.
+* Everything that depends on the operating point is evaluated **at the device's flux**: ω_q = E₁ − E₀,
+  the global minimum φ_min of V = E_L φ²/2 − E_J cos(φ + 2π·flux), V''(φ_min), ω_p = √(8 E_C V''),
+  φ_zpf = (2E_C/V'')^¼, n_zpf = 1/(2φ_zpf), hence ω_d (for the ω_q / ω_p references) and ε(η).
 * Branch analysis (Blais): the branch b mode at each η is the one with maximum overlap with
   branch b at the previous η (one-to-one, Hungarian on |overlap|²). ⟨N⟩_b = Σ_j j |⟨j|b̃⟩|².
 * Default dims: `5:150:5, 160:300:10, 325:600:25` (57 sizes).
@@ -115,11 +127,100 @@ bash fluxonium_dim_sweep.sh --resume <data folder>   # finish it after a timeout
   `max_steps`, memory and η_max; with several frequency batches there is a progress line per batch.
 * Only H100/H200/B200 partitions are requested, because the solver runs in float64 and the other
   GPUs are slow in FP64.
-* Plot: open `plot_fluxonium_dim_sweep.ipynb` and set `DATA_DIR` to the data folder; nothing else
-  is needed. Every plot has a drive-frequency slider (`ipywidgets`); `FLUX` picks the flux point of
-  the detailed sections. `USE_SLIDERS=False` (or `FLX_SLIDERS=0`) draws static plots at
+* Plot: open `p050_plot_fluxonium_dim_sweep.ipynb` and set `DATA_DIR` to the data folder; nothing else
+  is needed. Every plot has a drive-frequency slider and, with several flux values, a flux slider
+  (`ipywidgets`). `USE_SLIDERS=False` (or `FLX_SLIDERS=0`) draws static plots at `POINT`,
   `FREQ_IDX`, e.g. for exporting to html/pdf. The notebook copy inside a data folder
   (`code/fluxonium_dim_sweep/`) finds its data folder by itself.
+
+## Sweeping devices: `fluxonium_gamma_beta_sweep`
+
+The circuit is given by
+
+    β = E_J/E_L,   ω₀ = √(8 E_C E_L (1+β))  (plasma frequency at flux 0),   γ₀ = √(8 E_L (1+β)/E_C)
+    ⇒  E_C = ω₀/γ₀,   E_L = ω₀γ₀ / (8(1+β)),   E_J = β E_L        (fluxonium_system.circuit_from_gamma_beta)
+
+and every combination of `OMEGA0_VALUES` × `GAMMA0_VALUES` × `BETA_VALUES` × `FLUX_VALUES` is a
+*device point*. For each point, everything of the single-device sweep is repeated: all `DIMS`, all
+drive frequencies (multiples of that point's ω_q at its flux) and all η, with ε from that point's
+ω_p and n_zpf at its flux. ω₀ only defines the circuit, so at flux ≠ 0, ω_p ≠ ω₀. The old default
+device EJ=6, EC=0.2, EL=8 GHz is ω₀/2π = 4.7329 GHz, γ₀ = 23.664, β = 0.75.
+
+**η grid per device point** (`ETA_UNITS`, `ETA_START`, `ETA_END`, `ETA_NUM` in the config):
+η = linspace(ETA_START, ETA_END, ETA_NUM) × scale, where
+* `ETA_UNITS="n_zpf"` (default; with 0, 1.5, 201): scale = n_zpf of the point at its flux, so η
+  runs over 0 … 1.5 n_zpf and every (γ₀, β, flux) point has its own grid. At flux 0,
+  n_zpf = √γ₀/4 (e.g. γ₀ = 20: η = 0 … 1.677).
+* `ETA_UNITS="absolute"`: scale = 1, the same η grid for every point (as in `fluxonium_dim_sweep`).
+
+ETA_NUM points per device either way. The files hold the absolute η values (`drive/eta`; config
+`eta_start`/`eta_end`) plus `eta_units`, `eta_scale`, `eta_start_in_units`, `eta_end_in_units`
+(also in `point_info.json`). The absolute range is rounded to 12 significant digits, so every task
+of a point gets exactly the same grid.
+
+**Collections: the grid can be filled in over several submissions.** `RUN_NAME` names a
+*collection*, `output_data/<RUN_NAME>/`:
+```
+output_data/<RUN_NAME>/
+    collection_settings.sh        settings every submission must share (written by the first one)
+    collection.log                one line per submission
+    <job name>_<array job id>/    one submission: sweep_info.json, points.txt, config.sh, code/,
+        OM5_G20_B0.75_F0/         submissions.log, and one folder per device point:
+            dim_XXXX[_fpartKKKofNNN].h5, point_info.json
+```
+* A submission computes only the grid points that no earlier submission of the collection has.
+  For example, first `GAMMA0_VALUES="10:40:5" BETA_VALUES="0.75"`, later `BETA_VALUES="0.5:2:0.25"`:
+  the second submission skips the β=0.75 points. `--dry-run` lists every grid point as new or as
+  skipped, with the submission that has it.
+* The settings marked `[shared]` in the config are fixed for the whole collection: cutoff, drive
+  frequencies, reference and sin/cos, the η grid (incl. `ETA_UNITS`), tolerances and tracked branches. A submission
+  with different values is refused, with the difference shown. Use a new `RUN_NAME` to change
+  them. DIMS, the split settings and SAVE_ALL_MODES may differ between submissions.
+* `--recompute` computes grid points again even if the collection has them (e.g. after a code
+  change). The notebook then uses the newest submission with results for those points;
+  `Collection(path, submissions=[...])` selects submissions explicitly.
+* `--resume <submission folder>` finishes one submission with its frozen parameters and code.
+  A point claimed by a submission whose jobs were cancelled is finished this way (or with
+  `--recompute`).
+* Array: device points are dealt out to `n_groups = ceil(n_points / POINTS_PER_TASK)` groups (group k
+  runs points k, k+n_groups, … one after another). Each group is further split into
+  `FREQ_TASKS` × `DIM_TASKS` tasks, as before. Array index =
+  (group × FREQ_TASKS + freq_task) × DIM_TASKS + dim_task.
+* Cost: every device point costs a whole single-device run (all DIMS). Trim `DIMS` for large
+  grids. Each point checks its operators against `CUTOFF_CHECK`. Points that are not converged in
+  the cutoff are flagged in the log and the notebook.
+
+```bash
+# edit c050_fluxonium_gamma_beta_sweep_config.sh (RUN_NAME, GAMMA0_VALUES, BETA_VALUES, DIMS, ...)
+bash s050_fluxonium_gamma_beta_sweep.sh --dry-run
+bash s050_fluxonium_gamma_beta_sweep.sh             # prints "COLLECTION (give this to the notebook): ..."
+BETA_VALUES="1,1.5,2" bash s050_fluxonium_gamma_beta_sweep.sh      # later: adds only the new points
+bash s050_fluxonium_gamma_beta_sweep.sh --resume output_data/<RUN_NAME>/<job name>_<id>
+python m050_fluxonium_gamma_beta_sweep.py --point 5,20,0.75,0 --dims 10,20 --data_dir test   # one point by hand
+```
+
+**Plotting**: set `DATA_DIR` in `p050_plot_fluxonium_dim_sweep.ipynb` to the collection folder. The
+notebook shows every point computed so far:
+* a coverage map (computed / not yet computed) and a table of the devices;
+* all single-point plots, with sliders for γ₀, β (and any other parameter with more than one
+  value) and the drive frequency. A combination that was not computed shows the nearest point;
+* η_max and d_conv across device points, as curves vs `X_AXIS` per `SERIES_AXIS` value and as a
+  map in which missing points are blank.
+
+With `ETA_IN_NZPF = True` (automatic when the collection used `ETA_UNITS="n_zpf"`), every η axis and
+every η_max is shown as η/n_zpf of its point, so all points share the 0 … 1.5 axis. Set it to False
+for absolute η.
+
+From Python:
+```python
+from analysis_utils import open_data
+col = open_data("output_data/<RUN_NAME>"); col.describe()
+col.points, col.axes(), col.status()
+p = col.find(gamma0=20, beta=0.75)                  # nearest computed point
+col.avg_n(p, dim, freq_idx), col.eta_max(p), col.system(p), col.drive(p), col.circuit(p)
+col.drive(p)["eta"], col.eta_units(p)              # this point's eta grid (absolute) and its n_zpf scale
+```
+`col.eta` exists only if all points share one η grid (not with `ETA_UNITS="n_zpf"`).
 
 ## Speed-ups used
 
@@ -199,4 +300,24 @@ On CPU locally:
   submission, frozen parameters and code (edits after submission are ignored), the (flux,
   frequency part, dim group) task mapping, `--resume` (recomputes only missing files), log folders.
   The notebook was run on the resulting data folder at several slider positions.
-  **It has not yet run on Bouchet itself.**
+* `m050_fluxonium_gamma_beta_sweep.py` at (ω₀, γ₀, β) = (√22.4, √560, 0.75) GHz and flux 0.2 gives
+  bit-identical EJ, EC, EL, ω_q, ω_p, n_zpf, ε, ⟨N⟩ and quasienergies to `fluxonium_dim_sweep.py`
+  with EJ=6, EC=0.2, EL=8.
+* Collection workflow, tested with the same stand-ins:
+  * submissions that add β values skip the existing points;
+  * a change of a shared setting is refused;
+  * `--resume` recomputes only missing files;
+  * `--recompute` duplicates are resolved to the newest submission;
+  * a half-made submission folder is removed if submission fails.
+
+  The notebook ran without errors on a partly computed collection (every plot at every point and
+  frequency; slider and static modes), and on an old single-device data folder.
+* `ETA_UNITS="n_zpf"`:
+  * every point's grid is exactly linspace(0, 1.5, N) × n_zpf (√γ₀/4 at flux 0; the flux-dependent
+    n_zpf at flux ≠ 0), and ε(η) and η_max are consistent with it;
+  * reruns and `--resume` reuse the finished files;
+  * `--eta_units absolute` is still bit-identical to `fluxonium_dim_sweep.py`;
+  * collections made before `ETA_UNITS` existed (absolute) still accept matching submissions and
+    refuse n_zpf ones;
+  * the notebook ran with η/n_zpf and with absolute axes.
+* **None of this has run on Bouchet itself yet.**
